@@ -28,6 +28,41 @@ impl CubicBezier {
         }
     }
 
+    // Measure signed distances in world units along the supporting line.
+    fn line_hits(
+        &self,
+        origin: P2,
+        direction: U2,
+        min: Float,
+        max: Float,
+    ) -> impl Iterator<Item = (Float, Float, P2)> + '_ {
+        let normal = V2::new(-direction.y, direction.x);
+        let heights = self.points.map(|p| (p - origin).dot(&normal));
+        // A large coordinate along the line should not inflate the tolerance
+        // perpendicular to it (e.g. a distant origin on a horizontal line).
+        let tolerance = |axis: &V2| {
+            let weights = axis.abs();
+            let scale = self
+                .points
+                .iter()
+                .chain([&origin])
+                .map(|p| p.coords.abs().dot(&weights))
+                .fold(0., Float::max);
+            64. * Float::EPSILON * scale
+        };
+        let clip_tol = tolerance(&direction);
+
+        line_parameters(heights, tolerance(&normal))
+            .into_iter()
+            .filter_map(move |t| {
+                // Reconstructing the point as origin + r * direction can lose
+                // precision when the line starts far away from the curve.
+                let point = self.eval_at_t(t);
+                let r = (point - origin).dot(&direction);
+                (min - clip_tol <= r && r <= max + clip_tol).then_some((r, t, point))
+            })
+    }
+
     pub fn normal_at_t(&self, t: Float) -> Normal {
         let t2 = t.powi(2);
         let tt2 = t - t2;
@@ -42,10 +77,60 @@ impl CubicBezier {
 
     pub fn eval_at_t(&self, t: Float) -> P2 {
         (1. - t).powi(3) * self.points[0]
-            + (1. - t).powi(2) * t * self.points[1].coords
-            + (1. - t) * t.powi(2) * self.points[2].coords
+            + 3. * (1. - t).powi(2) * t * self.points[1].coords
+            + 3. * (1. - t) * t.powi(2) * self.points[2].coords
             + t.powi(3) * self.points[3].coords
     }
+}
+
+// Find the isolated zeros of the signed distance to the line on [0, 1].
+// Split at extrema so each interval is monotone. Normalizing to a monic
+// cubic is unstable when the direction makes the leading coefficient tiny.
+fn line_parameters([y0, y1, y2, y3]: [Float; 4], tol: Float) -> Vec<Float> {
+    let a = y3 - y0 + 3. * (y1 - y2);
+    let b = 3. * (y0 - 2. * y1 + y2);
+    let c = 3. * (y1 - y0);
+    let height = |t: Float| ((a * t + b) * t + c) * t + y0;
+
+    let mut cuts = vec![0., 1.];
+    if a.abs() > tol {
+        // Solve 3at² + 2bt + c = 0 without cancellation for either root.
+        let discriminant = b * b - 3. * a * c;
+        if discriminant > 0. {
+            let q = -b - discriminant.sqrt().copysign(b);
+            cuts.extend([q / (3. * a), c / q]);
+        }
+    } else if b.abs() > tol {
+        cuts.push(-c / (2. * b));
+    } else if c.abs() <= tol {
+        return vec![]; // Parallel or coincident.
+    }
+    cuts.retain(|t| (0.0..=1.0).contains(t));
+    cuts.sort_by(Float::total_cmp);
+    cuts.dedup();
+
+    let mut roots = Vec::new();
+    for pair in cuts.windows(2) {
+        let (mut lo, mut hi) = (pair[0], pair[1]);
+        let (left, right) = (height(lo), height(hi));
+        if left.abs() <= tol {
+            roots.push(lo); // Include a tangent only once.
+        } else if right.abs() > tol && left.signum() != right.signum() {
+            for _ in 0..Float::MANTISSA_DIGITS {
+                let mid = (lo + hi) * 0.5;
+                if height(mid).is_sign_negative() == left.is_sign_negative() {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            roots.push((lo + hi) * 0.5);
+        }
+    }
+    if y3.abs() <= tol {
+        roots.push(1.);
+    }
+    roots
 }
 
 impl HasOrigin for CubicBezier {
@@ -122,48 +207,19 @@ impl Mirror for CubicBezier {
 impl Intersect<Ray> for CubicBezier {
     type Intersection = Reflection;
     fn intersect(&self, ray: &Ray) -> Option<Self::Intersection> {
-        let rot = Rot2::rotation_between(&V2::new(1., 0.), &ray.get_direction());
-        // inv translate => inv rotate
-        let points: Vec<P2> = self
-            .points
-            .iter()
-            .map(|p| P2::from(rot.inverse() * (p - ray.get_origin().coords).coords))
-            .collect();
-        // intersect: get closest positive t
-        let pa = 3. * (points[1] - points[2]) - points[0].coords + points[3].coords;
-        let pb = 3. * (points[0] - 2. * points[1] + points[2].coords);
-        let pc = 3. * (points[1] - points[0]);
-        let pd = points[0];
-        let mut rs: Vec<(Float, Float)> = cubic_roots(0, pb.y / pa.y, pc.y / pa.y, pd.y / pa.y)
-            .iter()
-            .map(|t| (t.powi(3) * pa.x + t.powi(2) * pb.x + t * pc.x + pd.x, *t))
-            .filter(|(r, t)| *t >= 0. && *t <= 1. && *r >= 0.)
-            .collect();
-        get_smallest_positive_by(&mut rs, |(r, _t)| *r)
-            .map(|(r, t)| (ray.eval_at_r(r), self.normal_at_t(t)))
+        self.line_hits(ray.get_origin(), ray.get_direction(), 0., Float::INFINITY)
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, t, point)| (point, self.normal_at_t(t)))
     }
 }
 
 impl Intersect<LineSegment> for CubicBezier {
     type Intersection = Vec<Reflection>;
     fn intersect(&self, ls: &LineSegment) -> Option<Self::Intersection> {
-        let rot = Rot2::rotation_between(&V2::new(1., 0.), &ls.get_direction());
-        // inv translate => inv rotate
-        let points: Vec<P2> = self
-            .points
-            .iter()
-            .map(|p| P2::from(rot.inverse() * (p - ls.get_origin().coords).coords))
-            .collect();
-        // intersect: get closest positive t
-        let pa = 3. * (points[1] - points[2]) - points[0].coords + points[3].coords;
-        let pb = 3. * (points[0] - 2. * points[1] + points[2].coords);
-        let pc = 3. * (points[1] - points[0]);
-        let pd = points[0];
-        let intersections: Vec<_> = cubic_roots(0, pb.y / pa.y, pc.y / pa.y, pd.y / pa.y)
-            .iter()
-            .map(|t| (t.powi(3) * pa.x + t.powi(2) * pb.x + t * pc.x + pd.x, *t))
-            .filter(|(r, t)| *t >= 0. && *t <= 1. && *r >= 0. && *r <= 1.)
-            .map(|(r, t)| (ls.eval_at_r(r), self.normal_at_t(t)))
+        let length = ls.length();
+        let intersections: Vec<_> = self
+            .line_hits(ls.get_a(), ls.get_direction(), 0., length)
+            .map(|(_, t, point)| (point, self.normal_at_t(t)))
             .collect();
         if intersections.is_empty() {
             return None;
@@ -175,25 +231,14 @@ impl Intersect<LineSegment> for CubicBezier {
 impl Intersect<Line> for CubicBezier {
     type Intersection = Reflection;
     fn intersect(&self, line: &Line) -> Option<Self::Intersection> {
-        let rot = Rot2::rotation_between(&V2::new(1., 0.), &line.get_direction());
-        // inv translate => inv rotate
-        let points: Vec<P2> = self
-            .points
-            .iter()
-            .map(|p| P2::from(rot.inverse() * (p - line.get_origin().coords).coords))
-            .collect();
-        // intersect: get closest positive t
-        let pa = 3. * (points[1] - points[2]) - points[0].coords + points[3].coords;
-        let pb = 3. * (points[0] - 2. * points[1] + points[2].coords);
-        let pc = 3. * (points[1] - points[0]);
-        let pd = points[0];
-        let mut rs: Vec<(Float, Float)> = cubic_roots(0, pb.y / pa.y, pc.y / pa.y, pd.y / pa.y)
-            .iter()
-            .map(|t| (t.powi(3) * pa.x + t.powi(2) * pb.x + t * pc.x + pd.x, *t))
-            .filter(|(_r, t)| *t >= 0. && *t <= 1.)
-            .collect();
-        get_smallest_positive_by(&mut rs, |(r, _t)| *r)
-            .map(|(r, t)| (line.eval_at_r(r), self.normal_at_t(t)))
+        self.line_hits(
+            line.get_origin(),
+            line.get_direction(),
+            Float::NEG_INFINITY,
+            Float::INFINITY,
+        )
+        .min_by(|a, b| a.0.abs().total_cmp(&b.0.abs()))
+        .map(|(_, t, point)| (point, self.normal_at_t(t)))
     }
 }
 
